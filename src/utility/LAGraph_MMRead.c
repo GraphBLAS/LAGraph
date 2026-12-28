@@ -785,13 +785,36 @@ int LAGraph_MMRead
                 }
                 if (MM_storage == MM_general)
                 {
-                    // dense general matrix
-                    nvals = nrows * ncols ;
+                    // dense general matrix: nvals = nrows * ncols
+                    size_t nr = (size_t) nrows ;
+                    size_t nc = (size_t) ncols ;
+                    size_t dense_nvals = 0 ;
+                    bool ok = ((GrB_Index) nr == nrows) &&
+                              ((GrB_Index) nc == ncols) &&
+                              LG_Multiply_size_t (&dense_nvals, nr, nc) ;
+                    LG_ASSERT_MSG (ok, GrB_OUT_OF_MEMORY,
+                        "matrix too large (nrows * ncols overflow)") ;
+                    nvals = (GrB_Index) dense_nvals ;
                 }
                 else
                 {
-                    // dense symmetric, skew-symmetric, or hermitian matrix
-                    nvals = nrows + ((nrows * nrows - nrows) / 2) ;
+                    // dense symmetric, skew-symmetric, or hermitian matrix:
+                    // nvals = nrows * (nrows + 1) / 2
+                    LG_ASSERT_MSG (nrows <= (GrB_Index) INT64_MAX,
+                        GrB_OUT_OF_MEMORY,
+                        "matrix too large (symmetric nvals overflow)") ;
+                    GrB_Index a = (nrows % 2 == 0) ? (nrows / 2) : nrows ;
+                    GrB_Index b = (nrows % 2 == 0) ? (nrows + 1)
+                        : ((nrows + 1) / 2) ;
+                    size_t sa = (size_t) a ;
+                    size_t sb = (size_t) b ;
+                    size_t dense_nvals = 0 ;
+                    bool ok = ((GrB_Index) sa == a) &&
+                              ((GrB_Index) sb == b) &&
+                              LG_Multiply_size_t (&dense_nvals, sa, sb) ;
+                    LG_ASSERT_MSG (ok, GrB_OUT_OF_MEMORY,
+                        "matrix too large (symmetric nvals overflow)") ;
+                    nvals = (GrB_Index) dense_nvals ;
                 }
             }
             else if (nitems == 3)
@@ -823,6 +846,9 @@ int LAGraph_MMRead
                     LAGRAPH_IO_ERROR, "invalid rectangular storage") ;
             }
 
+            LG_ASSERT_MSG (nvals <= (GrB_Index) INT64_MAX,
+                GrB_OUT_OF_MEMORY, "matrix too large (nvals overflow)") ;
+
             //------------------------------------------------------------------
             // header has been read in
             //------------------------------------------------------------------
@@ -851,7 +877,14 @@ int LAGraph_MMRead
     // allocate space for the triplets
     //--------------------------------------------------------------------------
 
-    GrB_Index nvals3 = ((MM_storage == MM_general) ? 1 : 2) * (nvals + 1) ;
+    size_t nvals_plus_1 = (size_t) (nvals + 1) ;
+    size_t factor = (MM_storage == MM_general) ? 1 : 2 ;
+    size_t nvals3_size = 0 ;
+    bool ok = ((GrB_Index) nvals_plus_1 == (nvals + 1)) &&
+              LG_Multiply_size_t (&nvals3_size, factor, nvals_plus_1) ;
+    LG_ASSERT_MSG (ok, GrB_OUT_OF_MEMORY,
+        "matrix too large (nvals overflow)") ;
+    GrB_Index nvals3 = (GrB_Index) nvals3_size ;
     LG_TRY (LAGraph_Malloc ((void **) &I, nvals3, sizeof (GrB_Index), msg)) ;
     LG_TRY (LAGraph_Malloc ((void **) &J, nvals3, sizeof (GrB_Index), msg)) ;
     LG_TRY (LAGraph_Malloc ((void **) &X, nvals3, typesize, msg)) ;
@@ -862,7 +895,7 @@ int LAGraph_MMRead
 
     GrB_Index i = -1, j = 0 ;
     GrB_Index nvals2 = 0 ;
-    for (int64_t k = 0 ; k < nvals ; k++)
+    for (GrB_Index k = 0 ; k < nvals ; k++)
     {
 
         //----------------------------------------------------------------------
