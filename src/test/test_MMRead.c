@@ -793,6 +793,101 @@ void test_array_pattern (void)
     OK (LG_brutal_teardown (msg)) ;
 }
 
+//------------------------------------------------------------------------------
+// test_MMRead_overflow: reject integer overflows in header size arithmetic
+//------------------------------------------------------------------------------
+
+static FILE *make_mm_tmpfile (const char *content)
+{
+    FILE *f = tmpfile ( ) ;
+    TEST_CHECK (f != NULL) ;
+    if (f != NULL)
+    {
+        TEST_CHECK (fputs (content, f) >= 0) ;
+        TEST_CHECK (fflush (f) == 0) ;
+        rewind (f) ;
+    }
+    return (f) ;
+}
+
+void test_MMRead_overflow (void)
+{
+    setup ( ) ;
+
+    const char *overflow_cases [ ] =
+    {
+        // dense general: nrows * ncols wraps uint64_t to 0
+        "%%MatrixMarket matrix array real general\n"
+        "4294967296 4294967296\n"
+        "1.0\n",
+
+        // dense symmetric: nrows * (nrows + 1) / 2 overflows uint64_t
+        "%%MatrixMarket matrix array real symmetric\n"
+        "6074001001 6074001001\n"
+        "1.0\n",
+
+        // coordinate general: nvals == UINT64_MAX wraps nvals + 1 to 0
+        "%%MatrixMarket matrix coordinate real general\n"
+        "2 2 18446744073709551615\n"
+        "1 1 1.0\n"
+        "1 2 2.0\n",
+
+        // coordinate symmetric: nvals == INT64_MAX overflows 2 * (nvals + 1)
+        "%%MatrixMarket matrix coordinate real symmetric\n"
+        "2 2 9223372036854775807\n"
+        "1 1 1.0\n"
+        "2 1 2.0\n",
+
+        NULL
+    } ;
+
+    for (int k = 0 ; overflow_cases [k] != NULL ; k++)
+    {
+        FILE *f = make_mm_tmpfile (overflow_cases [k]) ;
+        status = LAGraph_MMRead (&A, f, msg) ;
+        TEST_CHECK (status == GrB_OUT_OF_MEMORY) ;
+        TEST_MSG ("overflow case %d: expected GrB_OUT_OF_MEMORY, got %d [%s]",
+            k, status, msg) ;
+        TEST_CHECK (A == NULL) ;
+        OK (fclose (f)) ;
+        GrB_free (&A) ;
+    }
+
+    // sanity check: valid 3x3 dense symmetric matrix
+    const char *valid_sym =
+        "%%MatrixMarket matrix array real symmetric\n"
+        "3 3\n"
+        "1.0\n"
+        "2.0\n"
+        "3.0\n"
+        "4.0\n"
+        "5.0\n"
+        "6.0\n" ;
+    FILE *f = make_mm_tmpfile (valid_sym) ;
+    OK (LAGraph_MMRead (&A, f, msg)) ;
+    OK (fclose (f)) ;
+    OK (GrB_Matrix_nrows (&nrows, A)) ;
+    OK (GrB_Matrix_ncols (&ncols, A)) ;
+    OK (GrB_Matrix_nvals (&nvals, A)) ;
+    TEST_CHECK (nrows == 3 && ncols == 3 && nvals == 9) ;
+    double val = 0.0 ;
+    OK (GrB_Matrix_extractElement_FP64 (&val, A, 0, 1)) ;
+    TEST_CHECK (val == 2.0) ;
+    OK (GrB_Matrix_extractElement_FP64 (&val, A, 1, 0)) ;
+    TEST_CHECK (val == 2.0) ;
+    OK (GrB_Matrix_extractElement_FP64 (&val, A, 0, 2)) ;
+    TEST_CHECK (val == 3.0) ;
+    OK (GrB_Matrix_extractElement_FP64 (&val, A, 2, 0)) ;
+    TEST_CHECK (val == 3.0) ;
+    OK (GrB_Matrix_extractElement_FP64 (&val, A, 1, 2)) ;
+    TEST_CHECK (val == 5.0) ;
+    OK (GrB_Matrix_extractElement_FP64 (&val, A, 2, 1)) ;
+    TEST_CHECK (val == 5.0) ;
+    OK (GrB_free (&A)) ;
+
+    teardown ( ) ;
+}
+
 //-----------------------------------------------------------------------------
 // TEST_LIST: the list of tasks for this entire test
 //-----------------------------------------------------------------------------
@@ -802,6 +897,7 @@ TEST_LIST =
     { "MMRead", test_MMRead },
     { "karate", test_karate },
     { "MMRead_failures", test_MMRead_failures },
+    { "MMRead_overflow", test_MMRead_overflow },
     { "jumbled", test_jumbled },
     { "MMWrite", test_MMWrite },
     { "MMWrite_failures", test_MMWrite_failures },
