@@ -1742,6 +1742,7 @@ int LAGraph_LouvainIS(
 // LAGraph_DIMACSMaxFlowRead: read a DIMACS13 MaxFlow problem
 //------------------------------------------------------------------------------
 
+LAGRAPHX_PUBLIC
 int LAGraph_DIMACSMaxFlowRead
 (
     // output:
