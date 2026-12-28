@@ -1,6 +1,6 @@
 //----------------------------------------------------------------------------
 // LAGraph_CFL_RSM_internal: shared helpers for the RSM reachability family
-// (LAGraph_CFL_reachability_RSM and LAGraph_CFL_reachability_RSM_blocked)
+// (LAGraph_CFL_reachability_RSM)
 //----------------------------------------------------------------------------
 //
 // LAGraph, (c) 2019-2026 by The LAGraph Contributors, All Rights Reserved.

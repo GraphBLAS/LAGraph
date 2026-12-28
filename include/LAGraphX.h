@@ -1068,7 +1068,6 @@ int LAGraph_SquareClustering
 //
 //   3. RSM family (RSM struct, no CFG rules):
 //        LAGraph_CFL_reachability_RSM
-//        LAGraph_CFL_reachability_RSM_blocked
 //      Input:  RSM (regular structured grammar) + adj_matrices[t] per terminal;
 //              sources[] / num_sources / V.
 //      Output: a single reachable vector, allocated by the function.
@@ -1717,18 +1716,6 @@ LAGRAPHX_PUBLIC
 GrB_Info LAGraph_CFL_reachability_RSM(GrB_Vector *reachable, const GrB_Matrix *adj_matrices, const RSM *rsm,
                           const GrB_Index *sources, GrB_Index num_sources,
                           bool batch_terminal_transitions, char *msg);
-
-// LAGraph_CFL_reachability_RSM_blocked: alternative (blocked) implementation of the same
-// query as LAGraph_CFL_reachability_RSM.
-//
-// Computes the same reachable set using a different internal architecture
-// (blocked frontier matrices instead of per-configuration boxes). Parameters
-// and the output contract are identical to LAGraph_CFL_reachability_RSM, except that
-// there is no batch_terminal_transitions hint.
-LAGRAPHX_PUBLIC
-GrB_Info LAGraph_CFL_reachability_RSM_blocked(GrB_Vector *reachable, const GrB_Matrix *adj_matrices,
-                                  const RSM *rsm, const GrB_Index *sources,
-                                  GrB_Index num_sources, char *msg);
 
 // LAGraph_CFL_AllPaths_Kronecker: All-Pairs CFL Reachability via the
 // Kronecker Product of the RSM and the Graph

@@ -1,6 +1,6 @@
 //------------------------------------------------------------------------------
 // LAGraph/experimental/test/test_CFL_reachability_RSM.c: test cases for the RSM-based
-// CFL path querying algorithms (LAGraph_CFL_reachability_RSM / LAGraph_CFL_reachability_RSM_blocked)
+// CFL path querying algorithm (LAGraph_CFL_reachability_RSM)
 //------------------------------------------------------------------------------
 //
 // LAGraph, (c) 2019-2026 by The LAGraph Contributors, All Rights Reserved.
@@ -8,12 +8,11 @@
 
 //------------------------------------------------------------------------------
 //
-// LAGraph_CFL_reachability_RSM and LAGraph_CFL_reachability_RSM_blocked compute the same reachable
-// set with different internal architectures (per-configuration boxes vs
-// blocked frontier matrices); LAGraph_CFL_reachability_RSM additionally offers the
-// batch_terminal_transitions hint, which groups terminal transitions into
-// families. Every functional test below therefore runs the query with all
-// three implementations and expects the same reachable set from each.
+// LAGraph_CFL_reachability_RSM computes the reachable set with
+// per-configuration boxes; its batch_terminal_transitions hint groups
+// terminal transitions into families. Every functional test below therefore
+// runs the query with and without batching and expects the same reachable
+// set from each.
 //
 //------------------------------------------------------------------------------
 
@@ -94,21 +93,17 @@ static void check_reachable(GrB_Vector result, GrB_Index V, const GrB_Index *exp
     free (got);
 }
 
-// Run the query with all three implementations - LAGraph_CFL_reachability_RSM without
-// batching (impl 0), LAGraph_CFL_reachability_RSM with batch_terminal_transitions (impl
-// 1), and LAGraph_CFL_reachability_RSM_blocked (impl 2) - and check the reachable set
+// Run the query with LAGraph_CFL_reachability_RSM without batching (impl 0)
+// and with batch_terminal_transitions (impl 1), and check the reachable set
 // against the expectation for each.
 static void check_all_impls(const char *name, RSM *rsm, GrB_Matrix *graph_term,
                             GrB_Index V, const GrB_Index *sources, GrB_Index n_sources,
                             const GrB_Index *expected, GrB_Index n_expected)
 {
-    for (int impl = 0; impl < 3; impl++)
+    for (int impl = 0; impl < 2; impl++)
     {
         GrB_Vector result = GrB_NULL;
-        GrB_Info info = (impl == 2)
-            ? LAGraph_CFL_reachability_RSM_blocked (&result, graph_term, rsm, sources, n_sources,
-                                       msg)
-            : LAGraph_CFL_reachability_RSM (&result, graph_term, rsm, sources, n_sources,
+        GrB_Info info = LAGraph_CFL_reachability_RSM (&result, graph_term, rsm, sources, n_sources,
                                impl == 1, msg);
         char tname[32];
         snprintf (tname, sizeof (tname), "%s/impl%d", name, impl);
@@ -381,11 +376,10 @@ void test_TC10_c_alias_overflow(void)
 }
 
 //------------------------------------------------------------------------------
-// TC12: zero sources is rejected (C2) for BOTH RSM variants.
-// A query with no source vertices is ill-posed; both entry points must return
+// TC12: zero sources is rejected (C2).
+// A query with no source vertices is ill-posed; the entry point must return
 // GrB_INVALID_VALUE before doing any work. The sources array is non-NULL so
-// that the count check (not the pointer check) is what fires: the two
-// variants order these two checks differently.
+// that the count check (not the pointer check) is what fires.
 //------------------------------------------------------------------------------
 void test_TC12_zero_sources(void)
 {
@@ -406,12 +400,6 @@ void test_TC12_zero_sources(void)
                                      msg);
     TEST_CHECK(info == GrB_INVALID_VALUE);
     TEST_MSG("LAGraph_CFL_reachability_RSM: expected GrB_INVALID_VALUE for 0 sources, got %d (%s)",
-             (int)info, msg);
-
-    // LAGraph_CFL_reachability_RSM_blocked: num_sources = 0 -> GrB_INVALID_VALUE
-    info = LAGraph_CFL_reachability_RSM_blocked (&result, graph_term, rsm, sources, 0, msg);
-    TEST_CHECK(info == GrB_INVALID_VALUE);
-    TEST_MSG("LAGraph_CFL_reachability_RSM_blocked: expected GrB_INVALID_VALUE for 0 sources, got %d (%s)",
              (int)info, msg);
 
     GrB_free (&result);
@@ -713,7 +701,7 @@ void test_TC23_empty_family_product(void)
 
 //------------------------------------------------------------------------------
 // TC24: a graph matrix with the wrong dimensions is rejected with
-// GrB_DIMENSION_MISMATCH by both RSM variants.
+// GrB_DIMENSION_MISMATCH.
 //------------------------------------------------------------------------------
 void test_TC24_dim_mismatch(void)
 {
@@ -740,12 +728,6 @@ void test_TC24_dim_mismatch(void)
     TEST_CHECK(info == GrB_DIMENSION_MISMATCH);
     TEST_MSG("TC24: LAGraph_CFL_reachability_RSM: expected GrB_DIMENSION_MISMATCH, got %d (%s)", (int)info,
              msg);
-    GrB_free (&result);
-
-    info = LAGraph_CFL_reachability_RSM_blocked (&result, graph_term, rsm, sources, 1, msg);
-    TEST_CHECK(info == GrB_DIMENSION_MISMATCH);
-    TEST_MSG("TC24: LAGraph_CFL_reachability_RSM_blocked: expected GrB_DIMENSION_MISMATCH, got %d (%s)",
-             (int)info, msg);
     GrB_free (&result);
 
     LG_CFL_free_rsm (rsm);
@@ -781,7 +763,7 @@ void test_TC25_degree_order(void)
 
 //------------------------------------------------------------------------------
 // TC26: the strong input validators reject malformed RSM/graph inputs. Each
-// case is checked against both RSM implementations:
+// case is checked against LAGraph_CFL_reachability_RSM:
 //   - a NULL adjacency matrix             -> GrB_NULL_POINTER
 //   - a NULL terminal matrix              -> GrB_NULL_POINTER
 //   - a NULL nonterminal matrix           -> GrB_NULL_POINTER
@@ -790,7 +772,7 @@ void test_TC25_degree_order(void)
 //   - nonterminal_count == 0              -> GrB_INVALID_VALUE
 //   - a final-state vector of wrong size  -> GrB_DIMENSION_MISMATCH
 //------------------------------------------------------------------------------
-static void check_both_impls_error(RSM *rsm, GrB_Matrix *graph_term,
+static void check_rsm_error(RSM *rsm, GrB_Matrix *graph_term,
                                    const GrB_Index *sources, GrB_Index n_sources,
                                    GrB_Info expected, const char *what)
 {
@@ -800,12 +782,6 @@ static void check_both_impls_error(RSM *rsm, GrB_Matrix *graph_term,
     TEST_CHECK(info == expected);
     TEST_MSG("%s: LAGraph_CFL_reachability_RSM expected %d, got %d (%s)", what, (int)expected,
              (int)info, msg);
-    GrB_free (&result);
-
-    info = LAGraph_CFL_reachability_RSM_blocked (&result, graph_term, rsm, sources, n_sources, msg);
-    TEST_CHECK(info == expected);
-    TEST_MSG("%s: LAGraph_CFL_reachability_RSM_blocked expected %d, got %d (%s)", what,
-             (int)expected, (int)info, msg);
     GrB_free (&result);
 }
 
@@ -823,7 +799,7 @@ void test_TC26_invalid_inputs(void)
         GrB_Matrix *graph_term = NULL;
         OK(LG_CFL_build_adj_matrices (graph, &graph_term, msg));
         GrB_free (&graph_term[0]);
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
                                "NULL adjacency matrix");
         LG_CFL_free_rsm (rsm);
         LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
@@ -836,7 +812,7 @@ void test_TC26_invalid_inputs(void)
         GrB_Matrix *graph_term = NULL;
         OK(LG_CFL_build_adj_matrices (graph, &graph_term, msg));
         GrB_free (&rsm->terminal_matrices[0]);
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
                                "NULL terminal matrix");
         LG_CFL_free_rsm (rsm);
         LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
@@ -849,7 +825,7 @@ void test_TC26_invalid_inputs(void)
         GrB_Matrix *graph_term = NULL;
         OK(LG_CFL_build_adj_matrices (graph, &graph_term, msg));
         GrB_free (&rsm->nonterminal_matrices[0]);
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
                                "NULL nonterminal matrix");
         LG_CFL_free_rsm (rsm);
         LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
@@ -862,7 +838,7 @@ void test_TC26_invalid_inputs(void)
         GrB_Matrix *graph_term = NULL;
         OK(LG_CFL_build_adj_matrices (graph, &graph_term, msg));
         GrB_free (&rsm->final_states[0]);
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_NULL_POINTER,
                                "NULL final-state vector");
         LG_CFL_free_rsm (rsm);
         LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
@@ -875,7 +851,7 @@ void test_TC26_invalid_inputs(void)
         GrB_Matrix *graph_term = NULL;
         OK(LG_CFL_build_adj_matrices (graph, &graph_term, msg));
         rsm->state_count = 0;
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_INVALID_VALUE,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_INVALID_VALUE,
                                "state_count == 0");
         LG_CFL_free_rsm (rsm);
         LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
@@ -889,7 +865,7 @@ void test_TC26_invalid_inputs(void)
         OK(LG_CFL_build_adj_matrices (graph, &graph_term, msg));
         GrB_Index saved_nonterm = rsm->nonterminal_count;
         rsm->nonterminal_count = 0;
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_INVALID_VALUE,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_INVALID_VALUE,
                                "nonterminal_count == 0");
         rsm->nonterminal_count = saved_nonterm;
         LG_CFL_free_rsm (rsm);
@@ -907,7 +883,7 @@ void test_TC26_invalid_inputs(void)
         OK(GrB_Vector_new (&bad, GrB_BOOL, Q + 1));
         GrB_free (&rsm->final_states[0]);
         rsm->final_states[0] = bad;
-        check_both_impls_error(rsm, graph_term, sources, 1, GrB_DIMENSION_MISMATCH,
+        check_rsm_error(rsm, graph_term, sources, 1, GrB_DIMENSION_MISMATCH,
                                "final-state vector of wrong size");
         LG_CFL_free_rsm (rsm);
         LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
