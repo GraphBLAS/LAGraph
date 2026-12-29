@@ -15,7 +15,8 @@
 
 include_directories (
     ${PROJECT_SOURCE_DIR}/src/utility
-    ${PROJECT_SOURCE_DIR}/deps/json_h )
+    ${PROJECT_SOURCE_DIR}/deps/json_h
+    ${PROJECT_SOURCE_DIR}/experimental/algorithm )
 
 file ( GLOB LAGRAPHX_LIB_SOURCES "utility/*.c" "algorithm/*.c" )
 

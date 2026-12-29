@@ -5,7 +5,7 @@
 // LAGraph, (c) 2019-2024 by The LAGraph Contributors, All Rights Reserved.
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Contributed by Georgiy Belyanin, Semyon Grigoriev, St. Petersburg State
+// Contributed by Georgiy Belyanin, Semyon Grigorev, St. Petersburg State
 // University.
 
 //------------------------------------------------------------------------------

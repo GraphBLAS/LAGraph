@@ -1002,32 +1002,967 @@ int LAGraph_SquareClustering
 //------------------------------------------------------------------------------
 // Algorithms for working with CFGs and graphs
 //------------------------------------------------------------------------------
+//
+// CFL-r (context-free language reachability) API: family overview and
+// common conventions.
+//
+// Problem: given a graph whose edges are labeled with terminal symbols and
+// a context-free grammar (CFG), determine which pairs of vertices are
+// connected by a path whose edge labels form a word of the language.
+//
+// Running example
+// ===============
+// The canonical CFL-r example, reused by the individual function docs below,
+// is the balanced-word grammar over a small graph:
+//
+// Graph:
+// ┌───┐   ┌───┐   ┌───┐   ┌───┐   ┌───┐
+// │ 0 ├───► 1 ├───► 2 ├───► 3 ├───► 4 │
+// └───┘ a └─┬─┘ a └─▲─┘ b └───┘ b └───┘
+//           │       │
+//           │ ┌───┐ │
+//          a└─► 5 ├─┘b
+//             └───┘
+//
+// Grammar: S -> aSb | ab        (language { a^n b^n : n >= 1 })
+//
+// The pairs reachable from S are:
+//   (0, 4) via "aabb"  (0-1-2-3-4)
+//   (0, 3) via "aabb"  (0-1-5-2-3)
+//   (1, 3) via "ab"    (1-2-3)
+//   (1, 2) via "ab"    (1-5-2)
+// Pairs such as (1, 4) are absent: "abb" and "abbb" are not in the language.
+//
+// The WCNF and EWCNF families take this grammar directly. The RSM
+// family takes the equivalent RSM for the same language:
+//   q0 --a--> q1, q1 --S--> q1, q1 --b--> q2 (final).
+//
+// Families
+// ========
+// The algorithms split into three families by language specification
+// (input representation):
+//
+//   1. WCNF family (LAGraph_rule_WCNF rules, built on LAGraph_CFL_reachability_core):
+//        LAGraph_CFL_reachability           reachability per nonterminal
+//        LAGraph_CFL_reachability_multsrc   reachability, multiple sources
+//        LAGraph_CFL_AllPaths               all-paths info per nonterminal
+//        LAGraph_CFL_single_path            one witness path per pair
+//        LAGraph_CFL_extract_single_path    materialize a witness path
+//      Input:  adj_matrices[t] per terminal t; WCNF rules;
+//              terms_count / nonterms_count / rules_count (GrB_Index).
+//      Output: outputs[k] per nonterminal k; handle array of size
+//              nonterms_count, allocated by the caller.
+//      Validation: shared validators (LAGraph_CFL_check_base_inputs).
+//
+//   2. EWCNF "adv" family (LAGraph_rule_EWCNF rules, optimized matrix layer):
+//        LAGraph_CFL_reachability_advanced
+//        LAGraph_CFL_AllPaths_advanced
+//        LAGraph_CFL_reachability_multsrc_advanced
+//      Input:  adj_matrices[s] per symbol s (terminals and nonterminals
+//              share one numbering); EWCNF rules; symbols_amount /
+//              rules_count (GrB_Index); uint8_t optimization bitmask.
+//      Output: outputs[k] per symbol k; handle array of size symbols_amount,
+//              allocated by the caller; slots for symbols that are not
+//              nonterminals are NULL.
+//      Validation: shared validators (check_adj_matrices +
+//                  check_grammar_input_ewcnf).
+//
+//   3. RSM family (RSM struct, no CFG rules):
+//        LAGraph_CFL_reachability_RSM            single reachable set
+//        LAGraph_CFL_AllPaths_Kronecker          all-pairs (Kronecker
+//                                                product method, multi-source
+//                                                BFS)
+//        LAGraph_CFL_AllPaths_Kronecker_incr     all-pairs (Kronecker
+//                                                product method, incremental
+//                                                transitive closure)
+//      Input:  RSM (regular structured grammar) + adj_matrices[t] per terminal
+//              (rsm->terminal_count of them); reachability_RSM also takes
+//              sources[] / num_sources / V.
+//      Output: reachability_RSM allocates a single reachable vector; the
+//              Kronecker variants allocate outputs[nt] per nonterminal +
+//              *M_transitions_out, with a caller-allocated handle array of
+//              size rsm->nonterminal_count.
+//      Validation: shared validators (check_rsm + check_adj_matrices).
+//
+// Rule formats (WCNF vs EWCNF)
+// ============================
+// LAGraph_rule_WCNF encodes classic Weak Chomsky Normal Form:
+//   N -> AB (A, B nonterminals), N -> a (terminal), N -> eps.
+// Terminals and nonterminals are numbered in separate ranges:
+// nonterminals in [0, nonterms_count), terminals in [0, terms_count).
+//
+// LAGraph_rule_EWCNF encodes Extended WCNF: RHS symbols may be terminals or
+// nonterminals (one shared numbering in [0, symbols_amount)), unary rules
+// N -> X are allowed, and indexed rule families (N_i -> A_i B) are
+// supported. EWCNF is strictly more expressive: the adv family requires it,
+// the WCNF family requires WCNF. There is no conversion helper: WCNF embeds
+// into EWCNF trivially, but EWCNF does not always reduce to WCNF (unary
+// rules, indexed families).
+//
+// Output contract and lifecycle (all families)
+// ============================================
+// The contract is uniform:
+//   - the CALLER allocates the output handle array (LAGraph_Calloc),
+//   - the FUNCTION allocates the matrices/vectors and fills the array,
+//   - the CALLER frees everything after use.
+// Per-family details:
+//   - WCNF family:  array size nonterms_count; every slot is filled.
+//   - adv family:   array size symbols_amount; slots for symbols that are
+//                   not nonterminals are NULL (skip them when freeing).
+//   - RSM family:   no array; the function allocates *reachable, the caller
+//                   frees it with GrB_free. On error return, *reachable is
+//                   NULL.
+//   - Kronecker:    array size rsm->nonterminal_count; every slot is filled,
+//                   plus *M_transitions_out (also function-allocated).
+// Custom element types (AllPaths, AllPaths_adv, single_path): the function
+// creates a GrB_Type handle passed out via all_paths_ptr_t / path_index_t.
+// The type must outlive the output matrices: free the matrices first, then
+// the type (or use the _free_outputs helpers, which do both). On error
+// return the function frees the type itself and nulls the handle (pass a
+// NULL-initialized handle; do not free it again).
+//
+// Free helpers
+// ============
+//   LAGraph_CFL_AllPaths_free_outputs      WCNF AllPaths matrices + type
+//   LAGraph_CFL_AllPaths_advanced_free_outputs  adv AllPaths matrices + type
+//   LAGraph_CFL_extract_single_path_free_outputs  the PathArray returned by
+//                                                 LAGraph_CFL_extract_single_path
+// For all other algorithms, free manually: GrB_free each non-NULL output
+// matrix/vector, then free the handle array (LAGraph_Free).
+//
+// LAGraph_CFL_AllPaths mode parameter
+// ===================================
+//   mode = 0 - postprocessing ("prefer"): the CFPQ core runs with a semiring
+//             that records preferred intermediate vertices, then a
+//             postprocessing pass builds the full AllPathsElem arrays.
+//   mode = 1 - CFPQ core: the core semiring computes the AllPathsElem
+//             arrays directly.
+//
+// Count types
+// ===========
+// Every count and index in the CFL-r public API (terms_count,
+// nonterms_count, rules_count, symbols_amount, num_sources, and
+// the rule-classification arrays/counts) is GrB_Index, matching the
+// GraphBLAS dimension/index type that the adjacency matrices and output
+// arrays use. The only signed integers left in the API are the rule symbol
+// ids (LAGraph_rule_WCNF / LAGraph_rule_EWCNF nonterm/prod_A/prod_B), which
+// use -1 as a sentinel and therefore must stay signed.
+//
+// Error semantics
+// ===============
+// Every entry point returns GrB_Info and takes a char *msg buffer of at
+// least LAGRAPH_MSG_LEN bytes (may be NULL). On success the buffer is
+// cleared; on failure it contains a human-readable description.
+//
+// Input validation
+// ================
+// Every family validates its inputs through the shared strong validators in
+// LAGraph_CFL_check_base_inputs.c, so the checks are uniform across families
+// and cannot drift:
+//   - LAGraph_CFL_check_adj_matrices: the per-symbol adjacency matrices
+//     (array non-NULL, every matrix non-NULL, adj_matrices[0] square defining
+//     the vertex count V, every matrix V x V);
+//   - LAGraph_CFL_check_grammar_input: a WCNF grammar (WCNF family);
+//   - LAGraph_CFL_check_grammar_input_ewcnf: an EWCNF grammar (adv family);
+//   - LAGraph_CFL_check_rsm: an RSM struct (RSM family:
+//     state/nonterminal counts positive, every terminal/nonterminal matrix
+//     non-NULL and Q x Q, every start state in range, every final-state
+//     vector non-NULL with size Q);
+//   - LAGraph_CFL_check_base_inputs: the WCNF convenience (adjacency matrices
+//     + WCNF grammar).
+// Each family adds its own domain-specific checks on top: the RSM family
+// checks the sources and the start nonterminal for reachability_RSM; the
+// all-pairs (Kronecker) RSM algorithms check terminal_count == terms_count
+// and that the Q x V Kronecker dimension fits in a GraphBLAS matrix.
+//------------------------------------------------------------------------------
 
 // Production rule of Context-free grammar in Weak Chomsky Normal Form
-// Rule defined by tuple of [NONTERM, PROD_A, PROD_B, INDEX] in Weak Chomsky Normal Form
-// Variable -> eps: [NONTERM, -1, -1, INDEX]
-// Variable -> term: [NONTERM, TERM, -1, INDEX]
-// Variable -> AB: [NONTERM, TERM1, TERM2, INDEX]
+// Rule defined by tuple of [NONTERM, PROD_A, PROD_B] in Weak Chomsky Normal Form
+// Variable -> eps: [NONTERM, -1, -1]
+// Variable -> term: [NONTERM, TERM, -1]
+// Variable -> AB: [NONTERM, TERM1, TERM2]
 //
 // Example:
 // Terms: [0 a] [1 b]
 // Nonterms: [0 S] [1 A] [2 B] [3 C]
-// S -> AB [0 1 2 0]
-// S -> AC [0 1 3 0]
-// C -> SB [3 0 2 0]
-// A -> a  [1 0 -1 0]
-// B -> b  [2 1 -1 0]
-// S -> eps [0 -1 -1 0]
+// S -> AB [0 1 2]
+// S -> AC [0 1 3]
+// C -> SB [3 0 2]
+// A -> a  [1 0 -1]
+// B -> b  [2 1 -1]
+// S -> eps [0 -1 -1]
 //
-// Warning: 
-// Variable -> _ B: [NONTERM, -1, TERM, INDEX] is not valid rule and may causes errors
+// Warning:
+// Variable -> _ B: [NONTERM, -1, TERM] is not valid rule and may causes errors
  typedef struct {
     int32_t nonterm; // prod_A != -1 && prod_B != -1 => Type of Rule is [Variable -> AB]
     int32_t prod_A;  // prod_A == -1 && prod_B == -1 => Type of Rule is [Variable -> eps]
     int32_t prod_B;  // prod_A != -1 && prod_B == -1 => Type of Rule is [Variable -> term]
-    int32_t index;   // For rules that can be grouped by index
  } LAGraph_rule_WCNF;
 
+
+typedef GrB_Info (*CFL_reachability_get_nvals)(GrB_Index *nvals, const GrB_Matrix A,
+    void *context);
+
+// Semiring bundle parameterizing LAGraph_CFL_reachability_core and the WCNF family.
+// Each field selects the GraphBLAS object the core uses for a specific
+// problem variant (reachability, all-paths, single-path, ...).
+typedef struct
+{
+    GrB_Type type; // Element type of the output matrices.
+    GrB_Semiring semiring; // Semiring for the matrix products (GrB_mxm).
+    GrB_BinaryOp add; // Accumulator for the matrix products and unions.
+    GrB_BinaryOp init_path; // Function for defining elements used to describe information about paths of length 0 and 1.
+                            // Depends on the specific task, therefore it is included in this structure.
+    CFL_reachability_get_nvals get_nvals; // Callback returning the number of entries of a
+                              // matrix (used for emptiness checks).
+    void *context; // Opaque pointer passed to get_nvals; holds any state the
+                   // callback needs (must outlive the call that uses it).
+    GrB_Scalar bottom_scalar; // Scalar holding the "no path" (bottom) value,
+                              // used to initialize path information.
+} CFL_Semiring;
+
+// Modes of LAGraph_CFL_AllPaths
+#define LAGRAPH_CFL_ALLPATHS_MODE_POSTPROCESSING 0
+#define LAGRAPH_CFL_ALLPATHS_MODE_CORE 1
+
+// Edge of the graph from vertex start to vertex end with terminal label
+typedef struct
+{
+    GrB_Index start;
+    GrB_Index label;
+    GrB_Index end;
+} Edge;
+
+// A single graph path: an ordered array of `len` edges.
+//
+// The `edges` array is allocated by LAGraph_CFL_extract_single_path and is
+// owned by the caller, which must free it (see the PathArray ownership note).
+typedef struct
+{
+    Edge *edges; // Array of `len` edges (caller-owned; free with LAGraph_Free).
+    GrB_Index len; // Number of edges in the path.
+} Path;
+
+// An array of paths, as returned by LAGraph_CFL_extract_single_path.
+//
+// Ownership: the caller owns the `paths` array and, for every i in
+// [0, count), the paths[i].edges array. Release the result with
+// LAGraph_CFL_extract_single_path_free_outputs (it frees paths[i].edges
+// for i in [0, count) and then paths). Entries in [count, capacity) are
+// uninitialized and must not be freed.
+typedef struct
+{
+    Path *paths; // Array of paths (caller-owned).
+    GrB_Index count; // Number of valid paths; paths[i] is valid for i in [0, count).
+    GrB_Index capacity; // Allocated length of the paths array (>= count).
+} PathArray;
+
+// Structure for storing single path information (element type of the
+// LAGraph_CFL_single_path output matrices).
+//
+// A PathIndex value at (i, j) describes one witness path from i to j
+// compactly: the path can be split at the auxiliary vertex `middle` into
+// two shorter paths, and `height` bounds the derivation tree height, which
+// LAGraph_CFL_extract_single_path uses to reconstruct the actual path.
+typedef struct
+{
+    GrB_Index middle; // Auxiliary vertex for merging paths
+    GrB_Index height;  // Minimum height of the derivation tree of the string formed by this path from a nonterminal
+} PathIndex;
+
+// Element type of the LAGraph_CFL_AllPaths output matrices.
+//
+// An AllPathsElem value at (i, j) stores the ordered list of intermediate
+// vertices through which all witness paths from i to j pass:
+//   - n == 1: the single intermediate vertex is in data.single_elem;
+//   - n > 1:  data.middle is a malloc'ed array of n sorted vertices
+//             (freed by LAGraph_CFL_AllPaths_free_outputs).
+typedef struct
+{
+    GrB_Index n;
+    union
+    {
+        GrB_Index single_elem;
+        GrB_Index* middle;
+    } data;
+} AllPathsElem;
+
+// LAGraph_CFL_AllPaths: All-Pairs Context-Free Language Path Information
+//
+// Computes, for every nonterminal, the matrix of all witness paths whose edge
+// labels form a word derivable from that nonterminal.
+//
+// Example:
+//
+// Graph:
+// ┌───┐   ┌───┐   ┌───┐   ┌───┐   ┌───┐
+// │ 0 ├───► 1 ├───► 2 ├───► 3 ├───► 4 │
+// └───┘ a └─┬─┘ a └─▲─┘ b └───┘ b └───┘
+//           │       │
+//           │ ┌───┐ │
+//          a└─► 5 ├─┘b
+//             └───┘
+//
+// Grammar: S -> aSb | ab
+//
+// outputs[S](1, 3) holds the witness path 1 -> 2 -> 3 (intermediate vertex 2),
+// and outputs[S](1, 2) holds 1 -> 5 -> 2 (intermediate vertex 5): both spell
+// "ab", which is in the language. (1, 4) is absent because "abb"/"abbb" are
+// not. For a recursive rule such as S -> aSb, the stored intermediates capture
+// every nesting level of the derivation.
+//
+// all_paths_ptr_t is a pointer to the type of elements of the outputs matrices.
+// Use GrB_free(all_paths_ptr_t) after you finish working with the outputs matrices.
+// Important: Do not free all_paths_ptr_t until all work with the output matrices is complete.
+// Accessing matrices after freeing their type is undefined behavior.
+// On error return the function frees the type and nulls *all_paths_ptr_t.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_AllPaths(
+    // Output
+    GrB_Matrix *outputs, // Array of matrices containing results.
+                         // The size of the array must be equal to nonterms_count.
+                         // Matrix elements are ordered arrays of intermediate vertices type AllPathsElem.
+                         // Before free outputs[k], you need to free arrays from all matrix elements.
+                         // For all values of M from the array of the matrix element
+                         // outputs[k] on the I row of the J column:
+                         // There are paths from I to M by nonterminal N1 and from M to J by nonterminal N2,
+                         // and A->N1 N2 where outputs[k] corresponds to nonterminal A.
+                         // GrB_INDEX_MAX in the array is a special value for A->eps and A->t.
+    // AllPaths type - elements of the output matrices.
+    GrB_Type *all_paths_ptr_t,      // Pass a pointer to GrB_Type.
+    // Input
+    const GrB_Matrix *adj_matrices, // Array of adjacency matrices representing the graph.
+                                    // The length of this array is equal to the count of
+                                    // terminals (terms_count).
+                                    //
+                                    // adj_matrices[t]: (i, j) == 1 if and only if there
+                                    // is an edge between nodes i and j with the label of
+                                    // the terminal corresponding to index 't' (where t is
+                                    // in the range [0, terms_count - 1]).
+    GrB_Index terms_count,            // The total number of terminal symbols in the CFG.
+    GrB_Index nonterms_count,         // The total number of non-terminal symbols in the CFG.
+    const LAGraph_rule_WCNF *rules, // The rules of the CFG.
+    GrB_Index rules_count,            // The total number of rules in the CFG.
+    uint8_t mode,                   // LAGRAPH_CFL_ALLPATHS_MODE_POSTPROCESSING or
+                                    // LAGRAPH_CFL_ALLPATHS_MODE_CORE
+    char *msg                       // Message string for error reporting.
+);
+
+// Free outputs and all_paths_ptr_t after you have finished working with the output matrices from LAGraph_CFL_AllPaths.
+// do outputs = NULL, all_paths_ptr_t = NULL after LAGraph_CFL_AllPaths_free_outputs
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_AllPaths_free_outputs(
+  GrB_Matrix* outputs,
+  GrB_Index nonterms_count,
+  GrB_Type* all_paths_ptr_t
+);
+
+// LAGraph_CFL_single_path: Context-Free Language Single Path Matrix-Based Algorithm
+//
+// This function computes, for each non-terminal and each pair of vertices (u, v) in the graph
+// (represented by adjacency matrices), one path from u to v where the edge labels form
+// a word from the language generated by the context-free grammar (represented by `rules`)
+// with the minimum derivation tree height.
+//
+// Terminals and non-terminals are enumerated by integers starting from zero.
+// The start non-terminal is the non-terminal with index 0.
+//
+// Note: This function does not compute the actual path, only information about it (represented by the PathIndex structure).
+// To reconstruct the full path as PathArray and Path structures, use the LAGraph_CFL_extract_single_path function.
+//
+// Important: Do not free path_index_t until all work with the output matrices is complete.
+// Accessing matrices after freeing their type is undefined behavior.
+// On error return the function frees the type and nulls *path_index_t.
+//
+// Example:
+//
+// Graph:
+// ┌───┐   ┌───┐   ┌───┐   ┌───┐   ┌───┐
+// │ 0 ├───► 1 ├───► 2 ├───► 3 ├───► 4 │
+// └───┘ a └─┬─┘ a └─▲─┘ b └───┘ b └───┘
+//           │       │
+//           │ ┌───┐ │
+//          a└─► 5 ├─┘b
+//             └───┘
+//
+// Grammar: S -> aSb | ab
+//
+// There are paths from node [1] to node [3] and from node [1] to node [2] that form the word "ab" ([1]-a->[2]-b->[3]
+// and [1]-a->[5]-b->[2]). The word "ab" is in the language generated by our context-free grammar, so the pairs (1, 3)
+// and (1, 2) will contain the corresponding path information.
+//
+// In contrast, the path from node [1] to node [4] forms the word "abb" ([1]-a->[2]-b->[3]-b->[4])
+// and the word "abbb" ([1]-a->[5]-b->[2]-b->[3]-b->[4]). The words "abb" and "abbb" are not in the language,
+// so the pair (1, 4) will not contain any path information.
+//
+// With this graph and grammar, information about the found paths from the start
+// non-terminal will be stored in the following matrix entries:
+// (0, 4) - because there exists a path (0-1-2-3-4) that forms the word "aabb"
+// (1, 3) - because there exists a path (1-2-3) that forms "ab"
+// (1, 2) - because there exists a path (1-5-2) that forms the word "ab"
+// (0, 3) - because there exists a path (0-1-5-2-3) that forms the word "aabb"
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_single_path(
+    // Output
+    GrB_Matrix *outputs,    // Array of matrices containing results.
+                            // The size of the array must be equal to nonterms_count.
+                            //
+                            // outputs[k]: (i, j) contains a PathIndex structure if and only if there is a path
+                            // from node i to node j whose edge labels form a word
+                            // derivable from the non-terminal 'k' of the specified CFG.
+    GrB_Type *path_index_t, // PathIndex type - elements of the output matrices
+    // Input
+    const GrB_Matrix *adj_matrices, // Array of adjacency matrices representing the graph.
+                                    // The length of this array is equal to the count of
+                                    // terminals (terms_count).
+                                    //
+                                    // adj_matrices[t]: (i, j) == 1 if and only if there
+                                    // is an edge between nodes i and j with the label of
+                                    // the terminal corresponding to index 't' (where t is
+                                    // in the range [0, terms_count - 1]).
+    GrB_Index terms_count,            // The total number of terminal symbols in the CFG.
+    GrB_Index nonterms_count,         // The total number of non-terminal symbols in the CFG.
+    const LAGraph_rule_WCNF *rules, // The rules of the CFG.
+    GrB_Index rules_count,            // The total number of rules in the CFG.
+    char *msg                       // Message string for error reporting.
+);
+
+// LAGraph_CFL_extract_single_path: Context-Free Language Single Path Extraction Algorithm
+//
+// For a given pair of vertices (start, end) and a non-terminal symbol (nonterminal),
+// this function extracts a single path corresponding to a string with the minimum derivation tree height.
+//
+// The vertex parameters are optional:
+//   - Passing GrB_INVALID_INDEX for start extracts paths from all possible
+//     start vertices
+//   - Passing GrB_INVALID_INDEX for end extracts paths to all possible end
+//     vertices
+//   - Passing GrB_INVALID_INDEX for both extracts one path for every pair of
+//     vertices in the graph
+// In all cases, results are returned as a PathArray containing one Path per pair.
+//
+// Terminals and non-terminals are enumerated by integers starting from zero.
+// The nonterminal to extract paths for is given by the `nonterminal` parameter.
+//
+// Note: This function must be called after LAGraph_CFL_single_path. The output
+// from that function (path_index_matrices) is used as the basis for path extraction.
+//
+// Example:
+//
+// Graph:
+// ┌───┐   ┌───┐   ┌───┐   ┌───┐   ┌───┐
+// │ 0 ├───► 1 ├───► 2 ├───► 3 ├───► 4 │
+// └───┘ a └─┬─┘ a └─▲─┘ b └───┘ b └───┘
+//           │       │
+//           │ ┌───┐ │
+//          a└─► 5 ├─┘b
+//             └───┘
+//
+// Grammar: S -> aSb | ab | eps
+//
+// For non-terminal S (index 0) with different start/end parameters, the function extracts the following paths:
+//
+// 1. Single path extraction (start = 0, end = 4):
+//    Returns path: 0 -a-> 1 -a-> 2 -b-> 3 -b-> 4 (word "aabb")
+//
+// 2. Epsilon path (start = end):
+//    For any vertex v, calling with start = v, end = v returns an empty path (word eps)
+//
+// 3. No path exists (start = 0, end = 5):
+//    No path from 0 to 5 forms a word of the language, so the pair (0, 5) is
+//    not included in the returned PathArray. The function returns GrB_SUCCESS;
+//    when no pair has a path, the PathArray is empty (count = 0).
+//
+// 4. Multiple paths (start = GrB_INVALID_INDEX, end = 3):
+//    Returns PathArray containing all paths to vertex 3:
+//    - (0, 3): 0 -a-> 1 -a-> 5 -b-> 2 -b-> 3 (word "aabb")
+//    - (1, 3): 1 -a-> 2 -b-> 3 (word "ab")
+//    - (3, 3): empty path (word eps)
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_extract_single_path(
+    // Output
+    PathArray *output, // Array of extracted paths.
+                       // When both start and end are fixed (not GrB_INVALID_INDEX),
+                       // the array contains at most one path.
+                       // When start or end is GrB_INVALID_INDEX (or both), the array
+                       // may contain multiple paths — one for each valid pair.
+                       // The caller owns the result and must free it with
+                       // LAGraph_CFL_extract_single_path_free_outputs (see the
+                       // PathArray struct).
+    // Input
+    GrB_Index start,                       // Source vertex of a graph path, in the range [0, n),
+                                           // where n is the number of vertices of the graph
+                                           // (GrB_INVALID_INDEX is returned otherwise).
+                                           // Pass GrB_INVALID_INDEX to get paths from all
+                                           // vertices of the graph.
+    GrB_Index end,                         // Destination vertex of a graph path, in the range [0, n),
+                                           // where n is the number of vertices of the graph
+                                           // (GrB_INVALID_INDEX is returned otherwise).
+                                           // Pass GrB_INVALID_INDEX to get paths to all
+                                           // vertices of the graph.
+    GrB_Index nonterminal,                   // Non-terminal symbol to derive paths for.
+    const GrB_Matrix *adj_matrices,        // Array of adjacency matrices representing the graph.
+                                           // The length of this array is equal to the count of
+                                           // terminals (terms_count).
+                                           //
+                                           // adj_matrices[t]: (i, j) == 1 if and only if there
+                                           // is an edge between nodes i and j with the label of
+                                           // the terminal corresponding to index 't' (where t is
+                                           // in the range [0, terms_count - 1]).
+    const GrB_Matrix *path_index_matrices, // Matrices containing information about existing paths for each non-terminal
+                                           //
+                                           // outputs[k]: (i, j) contains a PathIndex structure if and only if there is a path
+                                           // from node i to node j whose edge labels form a word
+                                           // derivable from the non-terminal 'k' of the specified CFG.
+    GrB_Index terms_count,                   // The total number of terminal symbols in the CFG.
+    GrB_Index nonterms_count,                // The total number of non-terminal symbols in the CFG.
+    const LAGraph_rule_WCNF *rules,        // The rules of the CFG.
+    GrB_Index rules_count,                   // The total number of rules in the CFG.
+    char *msg                              // Message string for error reporting.
+);
+
+// Frees the PathArray returned by LAGraph_CFL_extract_single_path: the
+// edges array of every valid path (i in [0, count)), then the paths array
+// itself. Sets output->paths to NULL and count/capacity to 0. A NULL
+// output is a no-op.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_extract_single_path_free_outputs(
+  PathArray* output
+);
+
+// This function groups rules of a context-free grammar in Weak Chomsky Normal Form
+// (represented by LAGraph_rule_WCNF structure) by their type:
+//   - epsilon rules (prod_A == -1 && prod_B == -1)
+//   - terminal rules (prod_A != -1 && prod_B == -1)
+//   - binary rules   (prod_A != -1 && prod_B != -1)
+//
+// It also counts the number of rules of each type.
+//
+// Important: This function does not validate the rules.
+// It assumes prior validation (e.g., by LAGraph_CFL_check_grammar_input).
+// The caller must allocate the three index arrays with at least rules_count
+// elements each; on return, the count outputs hold the number of rules of
+// each type, and their sum equals rules_count.
+
+LAGRAPHX_PUBLIC
+void LAGraph_CFL_classify_rules(
+    // Output
+    GrB_Index *eps_rules,  // Array of eps-rules
+    GrB_Index *eps_count,  // Number of epsilon rules
+    GrB_Index *term_rules, // Array of term-rules
+    GrB_Index *term_count, // Number of terminal rules
+    GrB_Index *bin_rules,  // Array of bin-rules
+    GrB_Index *bin_count,  // Number of binary rules
+    // Input
+    const LAGraph_rule_WCNF *rules, // Array of all rules
+    GrB_Index rules_count             // Number of rules
+);
+
+// LAGraph_CFL_check_grammar_input: Checks the input CFL grammar
+//
+// Checks:
+//   - The rule array is not NULL
+//   - Valid number of terms/non-terms/rules (> 0)
+//   - Correctly formed grammar rules in WCNF format
+//
+// If an error occurs: adds a message to the msg buffer,
+// returns the corresponding GrB_Info
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_check_grammar_input(
+    GrB_Index terms_count,            // Number of terminal symbols
+    GrB_Index nonterms_count,         // Number of non-terminal symbols
+    const LAGraph_rule_WCNF *rules, // Array of rules
+    GrB_Index rules_count,            // Number of rules in the grammar
+    char *msg                       // Message string for error reporting
+);
+
+// LAGraph_CFL_check_adj_matrices: Checks the per-symbol adjacency matrices
+//
+// The graph is given as an array of adjacency matrices, one per symbol. This
+// validator enforces the invariants that hold for every CFL-r family:
+//   - the array is not NULL and has at least one matrix;
+//   - every matrix is non-NULL;
+//   - adj_matrices[0] is square, and its dimension is the vertex count V;
+//   - every matrix is V x V (mutually conformant).
+// On success *out_V (if non-NULL) receives the vertex count V.
+//
+// If an error occurs: adds a message to the msg buffer,
+// returns the corresponding GrB_Info
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_check_adj_matrices(
+    const GrB_Matrix *adj_matrices, // Adjacency matrix array
+    GrB_Index count,                // Number of adjacency matrices (>= 1)
+    GrB_Index *out_V,               // [out] vertex count, or NULL
+    char *msg                       // Message string for error reporting
+);
+
+// LAGraph_CFL_check_base_inputs: Checks the input graph and CFL grammar for
+// algorithms working with it. Equivalent to calling
+// LAGraph_CFL_check_adj_matrices + LAGraph_CFL_check_grammar_input. See those
+// two functions for details.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_check_base_inputs(
+    const GrB_Matrix *adj_matrices, // Adjacency matrix array for terminals
+    GrB_Index terms_count,            // Number of terminal symbols
+    GrB_Index nonterms_count,         // Number of non-terminal symbols
+    const LAGraph_rule_WCNF *rules, // Array of rules
+    GrB_Index rules_count,            // Number of rules in the grammar
+    char *msg                       // Message string for error reporting
+);
+
+// RSM (recursive state machine): an equivalent representation of a CFG in
+// which every nonterminal is a finite-state machine over one common state
+// set of size state_count.
+//
+// A word w is derived from nonterminal nt if and only if there is a path
+// from start_states[nt] to some state in final_states[nt] whose transitions
+// are labeled by w: a transition may either consume a terminal (via
+// terminal_matrices[t]) or call another nonterminal (via
+// nonterminal_matrices[nt']).
+typedef struct
+{
+    GrB_Index state_count; // Size of the common state set (Q).
+    GrB_Index terminal_count; // Number of terminal symbols.
+    GrB_Index nonterminal_count; // Number of nonterminal symbols.
+    GrB_Index start_nonterminal; // Nonterminal whose language defines the query.
+    GrB_Matrix *terminal_matrices; // terminal_matrices[t]: Q x Q transitions
+                                   // consumed on terminal t.
+    GrB_Matrix *nonterminal_matrices; // nonterminal_matrices[nt]: Q x Q
+                                      // transitions that call nonterminal nt.
+    GrB_Index *start_states; // start_states[nt]: initial state of nt's machine.
+    GrB_Vector *final_states; // final_states[nt]: accepting states of nt's
+                              // machine (vector over the state set).
+} RSM;
+
+// LAGraph_CFL_check_rsm: Checks an RSM struct
+//
+// Enforces the invariants that hold for the RSM family:
+//   - the struct is not NULL;
+//   - state_count > 0 and nonterminal_count > 0;
+//   - the terminal_matrices and nonterminal_matrices arrays are non-NULL and
+//     every element is non-NULL and Q x Q (Q = state_count);
+//   - start_states is non-NULL and every start_states[nt] < Q;
+//   - final_states is non-NULL and every final_states[nt] is non-NULL with
+//     size Q.
+// (reachability_RSM additionally checks start_nonterminal and the sources;
+// the all-pairs (Kronecker) algorithms additionally check
+// terminal_count == terms_count.)
+//
+// If an error occurs: adds a message to the msg buffer,
+// returns the corresponding GrB_Info
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_check_rsm(
+    const RSM *rsm, // RSM struct to validate
+    char *msg       // Message string for error reporting
+);
+
+// LAGraph_CFL_check_rsm_sources: Checks the RSM sources and the flattened
+// workspace dimension for the source-based RSM reachability family
+//
+// Validates the RSM-specific invariants that depend on the source list and the
+// vertex count V (which the caller derives via LAGraph_CFL_check_adj_matrices):
+//   - start_nonterminal < nonterminal_count;
+//   - num_sources > 0 and sources is non-NULL;
+//   - num_sources <= V;
+//   - the flattened QV x V workspace fits in a GraphBLAS matrix
+//     (product_fits(V, V) and product_fits(Q, V), where Q = state_count);
+//   - every sources[i] < V.
+//
+// Must be called after LAGraph_CFL_check_rsm and LAGraph_CFL_check_adj_matrices
+// (the latter derives V). If an error occurs: adds a message to the msg buffer,
+// returns the corresponding GrB_Info.
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_check_rsm_sources(
+    const RSM *rsm,             // RSM struct to validate
+    const GrB_Index *sources,   // source vertices
+    GrB_Index num_sources,      // number of sources
+    GrB_Index V,                // vertex count (derived by check_adj_matrices)
+    char *msg                   // Message string for error reporting
+);
+
+// LAGraph_CFL_reachability_RSM: Context-Free Language Reachability via a Recursive
+// State Machine
+//
+// Determines the set of vertices reachable from the given sources by a path
+// whose edge labels form a word derived from rsm->start_nonterminal.
+//
+// Parameters:
+//   reachable: (output) vector of size V; reachable[v] is true if and only
+//              if v is reachable as described above. Allocated by this
+//              function; the caller frees it with GrB_free. On error return
+//              *reachable is NULL.
+//   adj_matrices: (input) array of V x V adjacency matrices, one per terminal;
+//              adj_matrices[t](i, j) is true if and only if there is an edge
+//              i -> j labeled with terminal t. The array and adj_matrices[0]
+//              must be non-NULL; the vertex count V is read from
+//              adj_matrices[0]'s dimensions. When rsm->terminal_count is 0,
+//              adj_matrices[0] is still required (it supplies V) and no
+//              terminal matrices are consulted.
+//   rsm: (input) the recursive state machine (see the RSM struct). The query
+//              nonterminal is rsm->start_nonterminal: unlike the other CFL
+//              families, which take an explicit nonterminal parameter, the
+//              RSM family specifies it as part of the machine.
+//   sources: (input) array of source vertices.
+//   num_sources: (input) number of source vertices (must be > 0).
+//   batch_terminal_transitions: (input) implementation hint; when true,
+//              terminal transitions are applied in batches.
+//   msg: (input/output) error message buffer of LAGRAPH_MSG_LEN bytes.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_reachability_RSM(GrB_Vector *reachable, const GrB_Matrix *adj_matrices, const RSM *rsm,
+                          const GrB_Index *sources, GrB_Index num_sources,
+                          bool batch_terminal_transitions, char *msg);
+
+// LAGraph_CFL_AllPaths_Kronecker: All-Pairs CFL Reachability via the
+// Kronecker Product of the RSM and the Graph
+//
+// Computes, for every nonterminal nt of the RSM, the matrix outputs[nt]
+// where (i, j) is true if and only if there is a path from vertex i to
+// vertex j whose edge labels form a word derived from nt.
+//
+// Despite the AllPaths_ name, outputs[nt] are Boolean reachability
+// relations, not path witnesses: unlike LAGraph_CFL_AllPaths and
+// LAGraph_CFL_AllPaths_advanced, which store the witnessing middle edges
+// per entry, no witness is stored here. Concrete paths can nevertheless be
+// reconstructed from M_transitions_out together with the RSM and the graph:
+// walk a product path from a start configuration of the query nonterminal
+// to a final configuration; a terminal-lifted step ((p,i) -> (q,j)) is the
+// graph edge i -> j itself, and a macro-step ((p,i) --nt--> (q,j)) expands
+// recursively into a product path of nt from its start configuration at i
+// to a final configuration at j (one exists whenever the step does).
+//
+// Parameters:
+//   M_transitions_out: (output) the transition matrix of the RSM expanded
+//              over the graph: a (Q*V) x (Q*V) matrix over the flattened
+//              (state, vertex) configurations; entry ((p,i), (q,j)) is true
+//              if and only if the expanded RSM has a transition from
+//              (p,i) to (q,j) — either terminal-lifted (p --t--> q in the
+//              RSM and a t-edge i -> j in the graph) or a nonterminal
+//              macro-transition (p --nt--> q in the RSM whose language
+//              realizes i -> j). Allocated by this function; the caller
+//              frees it.
+//   outputs: (output) array of rsm->nonterminal_count matrices, allocated
+//              by the caller (LAGraph_Calloc); every slot is filled. The
+//              caller frees each matrix and the array.
+//   adj_matrices: (input) array of rsm->terminal_count V x V adjacency
+//              matrices, one per terminal; adj_matrices[t](i, j) is true if
+//              and only if there is an edge i -> j labeled with terminal t.
+//   rsm: (input) the recursive state machine (see the RSM struct).
+//   msg: (input/output) error message buffer of LAGRAPH_MSG_LEN bytes.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_AllPaths_Kronecker(GrB_Matrix *M_transitions_out, GrB_Matrix *outputs,
+                                        const GrB_Matrix *adj_matrices,
+                                        const RSM *rsm, char *msg);
+
+// LAGraph_CFL_AllPaths_Kronecker_incr: incremental variant of
+// LAGraph_CFL_AllPaths_Kronecker.
+//
+// Computes the same outputs using an incremental closure update over the
+// accumulated Kronecker product instead of a frontier BFS. Parameters and
+// the output contract are identical to LAGraph_CFL_AllPaths_Kronecker.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_AllPaths_Kronecker_incr(GrB_Matrix *M_transitions_out, GrB_Matrix *outputs,
+                                             const GrB_Matrix *adj_matrices,
+                                             const RSM *rsm, char *msg);
+
+// LAGraph_CFL_reachability_multsrc: Multiple-Source Context-Free Language Reachability
+// Matrix-Based Algorithm
+//
+// This function determines the set of vertex pairs (u, v) in a graph (represented by
+// adjacency matrices) such that u is in the given set of source vertices `sources`, and
+// there is a path from u to v, where the edge labels form a word from the language
+// generated by the context-free grammar (represented by `rules`) and derivable from
+// the nonterminal `nonterminal`.
+//
+// Example:
+//
+// Graph:          0 --a--> 1 --b--> 2
+// Grammar:        S -> aB | a,  B -> b | eps
+// Sources:        {0}
+// Nonterminal:    S
+// output = { (0, 1), (0, 2) }: 0 reaches 1 via "a" and 2 via "ab".
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_reachability_multsrc
+(
+    // Output
+    GrB_Matrix *output, // A handle for the matrix containing results.
+                        // The function creates the matrix; the handle must be
+                        // NULL on entry and is freed by the caller.
+                        //
+                        // output: (i, j) = true if and only if there is a path
+                        // from node i to node j whose edge labels form a word
+                        // derivable from the specified CFG.
+    // Input
+    const GrB_Matrix *adj_matrices, // Array of adjacency matrices representing the graph.
+                                    // The length of this array is equal to the count of
+                                    // terminals (terms_count).
+                                    //
+                                    // adj_matrices[t]: (i, j) == 1 if and only if there
+                                    // is an edge between nodes i and j with the label of
+                                    // the terminal corresponding to index 't' (where t is
+                                    // in the range [0, terms_count - 1]).
+    const GrB_Index *sources,     // Array of source vertices
+    GrB_Index num_sources,              // The total number of source vertices
+    GrB_Index nonterminal,        // The nonterminal whose language defines the query:
+                                   // output contains the pairs (u, v) with u in
+                                   // sources and a u -> v path deriving nonterminal.
+                                   // Must be in the range [0, nonterms_count).
+    GrB_Index terms_count,            // The total number of terminal symbols in the CFG.
+    GrB_Index nonterms_count,         // The total number of non-terminal symbols in the CFG.
+    const LAGraph_rule_WCNF *rules, // The rules of the CFG.
+    GrB_Index rules_count,             // The total number of rules in the CFG.
+    char *msg                       // Message string for error reporting.
+);
+
+// Flags for indecies of EWCNF rules
+enum {
+    LAGraph_EWCNF_INDEX_NONTERM = 1 << 0,
+    LAGraph_EWCNF_INDEX_PROD_A  = 1 << 1,
+    LAGraph_EWCNF_INDEX_PROD_B = 1 << 2,
+};
+
+// Production rule of Context-free grammar in Extended Weak Chomsky Normal Form
+//
+// All grammar symbols (terminal and nonterminals) are presented by natural numbers from range [0; symbols_amount).
+//
+// Rule without indecies defined by tuple of [NONTERM, PROD_A, PROD_B, INDEXED_COUNT, INDEXED]
+// in Extended Weak Chomsky Normal Form where INDEXED_COUNT and INDEXED are zero:
+// Variable -> eps: [NONTERM, -1, -1, 0, 0]
+// Variable -> X: [NONTERM, PROD_X, -1, 0, 0]
+// Variable -> X Y: [NONTERM, PROD_X, PROD_Y, 0, 0]
+//
+// Where X, Y are arbitrary grammar symbols (terminal or nonterminal)
+//
+// Example:
+// Nonterms: [0 S] [1 A] [2 B] [3 C]
+// Terms: [4 a] [5 b]
+// S -> A B  [0  1  2 0 0]
+// S -> A b  [0  1  5 0 0]
+// S -> a B  [0  4  2 0 0]
+// S -> C    [0  3 -1 0 0]
+// A -> a    [1  4 -1 0 0]
+// B -> b    [2  5 -1 0 0]
+// C -> b    [3  5 -1 0 0]
+// S -> eps  [0 -1 -1 0 0]
+//
+// Warning: 
+// Variable -> _ B: [NONTERM, -1, PROD_B, INDEXED_COUNT, INDEXED] is not valid rule and may causes errors
+//
+// --------------- Indexed rules --------------- 
+// Rule may represent a family of indexed productions of size `indexed_count`.
+//
+// Indexed symbols are specified by 'indexed' bit mask
+// Posible indexed forms:
+// 
+//   1) N   -> A_i B        [N, A, B, INDEXED_COUNT, INDEX_PROD_A]
+//   2) N   -> A B_i        [N, A, B, INDEXED_COUNT, INDEX_PROD_A]
+//   3) N   -> A_i B_i      [N, A, B, INDEXED_COUNT, INDEX_PROD_A | INDEX_PROD_B]
+//   4) N_i -> A B          [N, A, B, INDEXED_COUNT, INDEX_NONTERM]
+//   5) N_i -> A_i B        [N, A, B, INDEXED_COUNT, INDEX_NONTERM | INDEX_PROD_A]
+//   6) N_i -> A B_i        [N, A, B, INDEXED_COUNT, INDEX_NONTERM | INDEX_PROD_B]
+//   7) N_i -> A_i B_i      [N, A, B, INDEXED_COUNT, INDEX_NONTERM | INDEX_PROD_A | INDEX_PROD_B]
+//
+// There are constraints about indexed rules:
+// 
+// 1) If symbol A is indexed in one rule, it must be indexed
+//    in all rules where it appears.
+// 2) If multiple symbols are indexed in the same rule,
+//    their indexed_count must be equal.
+// 3) Indexed symbols must be numbered consecutively:
+//    A_0, A_1, ..., A_{k-1} -> [base, base+1, ..., base+k-1]
+// 4) For indexed rules, base symbol A must represent by A_0.
+//
+// Actual rules are expanded as:
+//
+// for i in range [0; indexed_count)
+// N[_i] -> A[_i] B[_i]    (only for symbols marked as indexed)
+//
+// Example:
+// Z -> X_i Y (represented by [Z; X, Y, 3, INDEX_PROD_A]) expanded as:
+// 
+// Z -> X_0 Y
+// Z -> X_1 Y
+// Z -> X_2 Y
+//
+// --------------- Difference from standard Weak Chomsky Normal Form (WCNF) ---------------
+//
+// Standard WCNF allows only:
+//   N -> A B   (A,B are nonterminals)
+//   N -> a     (a are terminal)
+//   N -> eps
+//
+// EWCNF allows:
+//   N -> X Y   (X are terminal or nonterminal, Y are terminal or nonterminal)
+//   N -> X     (X are terminal or nonterminal)
+//   N -> eps
+//   and indexed rules.
+ typedef struct {
+    int32_t nonterm;       // LHS nonterminal symbol id
+    int32_t prod_A;        // first RHS symbol id or -1
+    int32_t prod_B;        // second RHS symbol id or -1
+    GrB_Index indexed_count; // Number of indexed rules (zero if not indexed)
+    uint8_t indexed;        // Bitmask of indexed symbols
+} LAGraph_rule_EWCNF;
+
+// LAGraph_CFL_classify_rules_ewcnf: groups the rules of an Extended Weak
+// Chomsky Normal Form grammar (represented by LAGraph_rule_EWCNF structures)
+// by their type:
+//   - epsilon rules (prod_A == -1 && prod_B == -1)
+//   - terminal rules (prod_A != -1 && prod_B == -1)
+//   - binary rules   (prod_A != -1 && prod_B != -1)
+//
+// It also counts the number of rules of each type.
+//
+// This is the EWCNF counterpart of LAGraph_CFL_classify_rules. The two rule
+// structs are not interchangeable: although they share the first three
+// fields, LAGraph_rule_WCNF elements are 24 bytes while LAGraph_rule_EWCNF
+// elements are 32, so an EWCNF array must not be cast to
+// const LAGraph_rule_WCNF * (array indexing would use the wrong stride).
+//
+// Important: This function does not validate the rules.
+// It assumes prior validation (e.g., by LAGraph_CFL_check_grammar_input_ewcnf).
+// The caller must allocate the three index arrays with at least rules_count
+// elements each; on return, the count outputs hold the number of rules of
+// each type, and their sum equals rules_count.
+
+LAGRAPHX_PUBLIC
+void LAGraph_CFL_classify_rules_ewcnf(
+    // Output
+    GrB_Index *eps_rules,  // Array of eps-rules
+    GrB_Index *eps_count,  // Number of epsilon rules
+    GrB_Index *term_rules, // Array of term-rules
+    GrB_Index *term_count, // Number of terminal rules
+    GrB_Index *bin_rules,  // Array of bin-rules
+    GrB_Index *bin_count,  // Number of binary rules
+    // Input
+    const LAGraph_rule_EWCNF *rules, // Array of all rules
+    GrB_Index rules_count             // Number of rules
+);
+
+// LAGraph_CFL_check_grammar_input_ewcnf: Checks an EWCNF grammar
+//
+// Checks:
+//   - The rule array is not NULL
+//   - Valid number of symbols/rules (> 0)
+//   - Correctly formed grammar rules in EWCNF format (symbol ranges, indexed
+//     groups in range, and no symbol used both in an indexed family and alone)
+//
+// If an error occurs: adds a message to the msg buffer,
+// returns the corresponding GrB_Info
+
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_check_grammar_input_ewcnf(
+    GrB_Index symbols_amount,        // Total number of symbols
+    const LAGraph_rule_EWCNF *rules, // Array of rules
+    GrB_Index rules_count,           // Number of rules
+    char *msg                        // Message string for error reporting
+);
 
 // LAGraph_CFL_reachability: Context-Free Language Reachability Matrix-Based Algorithm
 //
@@ -1062,7 +1997,7 @@ int LAGraph_SquareClustering
 //
 // In contrast, the path from node [1] to node [4] forms the word "abb"
 // ([1]-a->[2]-b->[3]-b->[4]) and the word "abbb" ([1]-a->[5]-b->[2]-b->[3]-b->[4]).
-// The words "aab" and "abbb" are not in the language, so the pair (1, 4) will not be
+// The words "abb" and "abbb" are not in the language, so the pair (1, 4) will not be
 // included in the result.
 //
 // With this graph and grammar, we obtain the following results:
@@ -1071,6 +2006,7 @@ int LAGraph_SquareClustering
 // (1, 2) - because there exists a path (1-5-2) that forms the word "ab"
 // (0, 3) - because there exists a path (0-1-5-2-3) that forms the word "aabb"
 
+LAGRAPHX_PUBLIC
 GrB_Info LAGraph_CFL_reachability
 (
     // Output
@@ -1089,12 +2025,242 @@ GrB_Info LAGraph_CFL_reachability
                                     // is an edge between nodes i and j with the label of
                                     // the terminal corresponding to index 't' (where t is
                                     // in the range [0, terms_count - 1]).
-    int64_t terms_count,            // The total number of terminal symbols in the CFG.
-    int64_t nonterms_count,         // The total number of non-terminal symbols in the CFG.
+    GrB_Index terms_count,            // The total number of terminal symbols in the CFG.
+    GrB_Index nonterms_count,         // The total number of non-terminal symbols in the CFG.
     const LAGraph_rule_WCNF *rules, // The rules of the CFG.
-    int64_t rules_count,            // The total number of rules in the CFG.
+    GrB_Index rules_count,            // The total number of rules in the CFG.
     char *msg                       // Message string for error reporting.
 ) ;
+
+// Optimization flags for the EWCNF "adv" family (LAGraph_CFL_reachability_advanced,
+// LAGraph_CFL_AllPaths_advanced, LAGraph_CFL_reachability_multsrc_advanced).
+// The optimizations parameter is a bitmask of these flags (implementation
+// hints; 0 disables all).
+enum {
+    LAGRAPH_CFL_OPT_EMPTY  = 1 << 0, // skip operations on empty matrices
+    LAGRAPH_CFL_OPT_FORMAT = 1 << 1, // manage storage formats
+    LAGRAPH_CFL_OPT_LAZY   = 1 << 2, // lazy matrix updates
+    LAGRAPH_CFL_OPT_BLOCK  = 1 << 3, // block optimization for indexed symbols
+};
+
+// LAGraph_CFL_reachability_advanced: Context-Free Language Reachability Matrix-Based
+// Algorithm
+//
+// This function determines the set of vertex pairs (u, v) in a graph (represented by
+// adjacency matrices) such that there is a path from u to v, where the edge labels
+// form a word from the language generated by the context-free grammar (represented by
+// `rules`).
+//
+// Terminals and non-terminals are enumerated by integers starting from zero.
+// The start non-terminal is the non-terminal with index 0.
+//
+// Example:
+//
+// Graph:
+// ┌───┐   ┌───┐   ┌───┐   ┌───┐   ┌───┐
+// │ 0 ├───► 1 ├───► 2 ├───► 3 ├───► 4 │
+// └───┘ a └─┬─┘ a └─▲─┘ b └───┘ b └───┘
+//           │       │
+//           │ ┌───┐ │
+//          a└─► 5 ├─┘b
+//             └───┘
+//
+// Grammar: S -> aSb | ab
+//
+// There are paths from node [1] to node [3] and from node [1] to node [2] that form
+// the word "ab" ([1]-a->[2]-b->[3] and [1]-a->[5]-b->[2]). The word "ab" is in the
+// language generated by our context-free grammar, so the pairs (1, 3) and (1, 2) will
+// be included in the result.
+//
+// Note: It doesn't matter how many paths exist from node [A] to node [B] that form a
+// word in the language. If at least one path exists, the pair ([A], [B]) will be
+// included in the result.
+//
+// In contrast, the path from node [1] to node [4] forms the word "abb"
+// ([1]-a->[2]-b->[3]-b->[4]) and the word "abbb" ([1]-a->[5]-b->[2]-b->[3]-b->[4]).
+// The words "abb" and "abbb" are not in the language, so the pair (1, 4) will not be
+// included in the result.
+//
+// With this graph and grammar, we obtain the following results:
+// (0, 4) - because there exists a path (0-1-2-3-4) that forms the word "aabb"
+// (1, 3) - because there exists a path (1-2-3) that forms "ab"
+// (1, 2) - because there exists a path (1-5-2) that forms the word "ab"
+// (0, 3) - because there exists a path (0-1-5-2-3) that forms the word "aabb"
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_reachability_advanced
+(
+    // Output
+    GrB_Matrix *outputs, // Array of matrices containing results.
+                         // The size of the array must be equal to the count
+                         // of symbols (symbols_amount).
+                         //
+                         // Each matrix is square, with size equal to the number of
+                         // vertices in the graph. Matrices are allocated by this
+                         // method, the caller must free them.
+                         //
+                         // outputs[k]: (i, j) = true if and only if there is a path
+                         // from node i to node j whose edge labels form a word
+                         // derivable from the nonterminal 'k' of the specified CFG.
+                         //
+                         // Note: outputs[t] is NULL if the symbol 't' is not a
+                         // nonterminal, i.e. it is not on the left side of any rule
+                         // (terminals and symbols unused by rules).
+    // Input
+    const GrB_Matrix *adj_matrices, // Array of adjacency matrices representing the graph.
+                                    // The length of this array is equal to the count of
+                                    // symbols (symbols_amount).
+                                    //
+                                    // Each matrix is square, with size equal to the
+                                    // number of vertices in the graph.
+                                    //
+                                    // adj_matrices[i]: (i, j) == 1 if and only if there
+                                    // is an edge between nodes i and j with the label of
+                                    // the symbol corresponding to index 'i' (where i is
+                                    // in the range [0, symbols_amount - 1]).
+                                    //
+                                    // Note: adj_matrices[N], where N is the index of a
+                                    // nonterminal, must be initialized as an empty square
+                                    // matrix of the same size as the other adjacency
+                                    // matrices (the number of vertices).
+    GrB_Index symbols_amount,          // Count of terminal and nonterminals
+    const LAGraph_rule_EWCNF *rules, // The rules of the CFG.
+    GrB_Index rules_count,              // The total number of rules in the CFG.
+    uint8_t optimizations,            // Bitmask of LAGRAPH_CFL_OPT_* flags
+    char *msg                        // Message string for error reporting.
+) ;
+
+// LAGraph_CFL_AllPaths_advanced: Optimized All-Pairs CFL Path Information
+// (Extended WCNF, optimized matrix layer)
+//
+// Computes, for every nonterminal of the CFG (a symbol on the left side
+// of at least one rule), the matrix outputs[k] whose (i, j) element is an
+// AllPathsElem describing all witness paths from i to j whose edge labels
+// form a word derivable from the nonterminal k.
+//
+// Parameters:
+//   outputs: (output) array of symbols_amount matrices, allocated by the
+//              caller (LAGraph_Calloc); the function allocates the matrices.
+//              Slots for symbols that are not on the left side of any rule
+//              are NULL (skip them when freeing).
+//              The caller frees them via
+//              LAGraph_CFL_AllPaths_advanced_free_outputs.
+//   all_paths_ptr_t: (output) the GrB_Type of the matrix elements
+//              (AllPathsElem), created by this function. Must outlive the
+//              output matrices; freed by LAGraph_CFL_AllPaths_advanced_free_outputs.
+//   adj_matrices: (input) array of adjacency matrices, one per symbol
+//              (terminals and nonterminals share one numbering); see
+//              LAGraph_CFL_reachability_advanced for the exact contract.
+//   symbols_amount: (input) count of terminals and nonterminals.
+//   rules: (input) the rules of the CFG in EWCNF.
+//   rules_count: (input) the total number of rules in the CFG.
+//   optimizations: (input) bitmask of LAGRAPH_CFL_OPT_* flags (implementation
+//              hints; 0 disables all).
+//   msg: (input/output) message string for error reporting.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_AllPaths_advanced(
+    GrB_Matrix *outputs,
+    GrB_Type *all_paths_ptr_t,
+    const GrB_Matrix *adj_matrices,
+    GrB_Index symbols_amount,
+    const LAGraph_rule_EWCNF *rules,
+    GrB_Index rules_count,
+    uint8_t optimizations,
+    char *msg
+);
+
+// Free outputs and all_paths_ptr_t after you have finished working with the
+// output matrices from LAGraph_CFL_AllPaths_advanced. Frees the element arrays of
+// every non-NULL output matrix, the matrices themselves, the handle array,
+// and finally the element type. Set outputs = NULL and all_paths_ptr_t =
+// NULL after the call.
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_AllPaths_advanced_free_outputs(
+  GrB_Matrix* outputs,
+  GrB_Index symbols_amount,
+  GrB_Type* all_paths_ptr_t
+);
+// `LAGraph_CFL_reachability_multsrc_advanced`: Optimized Multiple-Source Context-Free
+// Language Reachability Matrix-Based Algorithm
+//
+// This function determines the set of vertex pairs (u, v) in a graph (represented by
+// `adj_matrices`) such that u is in the given set of source vertices `sources`, and
+// there is a path from u to v, where the edge labels form a word from the language
+// generated by the context-free grammar (represented by `rules`).
+//
+// Terminals and non-terminals are enumerated by integers starting from zero.
+// The query nonterminal is given by the `nonterminal` parameter (it must be
+// a symbol on the left side of at least one rule).
+//
+// Example:
+//
+// Graph:
+// ┌───┐   ┌───┐   ┌───┐   ┌───┐   ┌───┐
+// │ 0 ├───► 1 ├───► 2 ├───► 3 ├───► 4 │
+// └───┘ a └─┬─┘ a └─▲─┘ b └───┘ b └───┘
+//           │       │
+//           │ ┌───┐ │
+//          a└─► 5 ├─┘b
+//             └───┘
+//
+// Grammar: S -> aSb | ab
+//
+// Src: { 0 }
+//
+// There are paths from node [1] to node [3] and from node [1] to node [2] that form
+// the word "ab" ([1]-a->[2]-b->[3] and [1]-a->[5]-b->[2]). The word "ab" is in the
+// language generated by our context-free grammar, so the pairs (1, 3) and (1, 2)
+// would be included in the result if node 1 were a source. Since the sources are
+// { 0 }, however, they are not included in the result.
+//
+// Note: It doesn't matter how many paths exist from node [A] to node [B] that form a
+// word in the language. If at least one path exists, the pair ([A], [B]) will be
+// included in the result.
+//
+// In contrast, the path from node [1] to node [4] forms the word "abb"
+// ([1]-a->[2]-b->[3]-b->[4]) and the word "abbb" ([1]-a->[5]-b->[2]-b->[3]-b->[4]).
+// The words "abb" and "abbb" are not in the language, so the pair (1, 4) will not be
+// included in the result.
+//
+// With this graph, this grammar and these sources, we obtain the following results:
+// (0, 4) - because there exists a path (0-1-2-3-4) that forms the word "aabb"
+// and starts from 0
+// (0, 3) - because there exists a path (0-1-5-2-3) that forms the word "aabb"
+// and starts from 0
+LAGRAPHX_PUBLIC
+GrB_Info LAGraph_CFL_reachability_multsrc_advanced
+(
+    // Output
+    GrB_Matrix *output, // A handle for the matrix containing results.
+                        // The function creates the matrix; the handle must be
+                        // NULL on entry and is freed by the caller.
+                        //
+                        // output: (i, j) = true if and only if there is a path
+                        // from node i to node j whose edge labels form a word
+                        // derivable from the specified CFG.
+    // Input
+    const GrB_Matrix *adj_matrices, // Array of adjacency matrices representing the graph.
+                                    // The length of this array is equal to the count of
+                                    // symbols (symbols_amount).
+                                    //
+                                    // adj_matrices[t]: (i, j) == 1 if and only if there
+                                    // is an edge between nodes i and j with the label of
+                                    // the symbol corresponding to index 't' (where t is
+                                    // in the range [0, symbols_amount - 1]).
+    const GrB_Index *sources,      // Array of source vertices
+    GrB_Index num_sources,                // The total number of source vertices
+    GrB_Index nonterminal,        // The nonterminal whose language defines the query:
+                                   // output contains the pairs (u, v) with u in
+                                   // sources and a u -> v path deriving nonterminal.
+                                   // Must be a symbol on the left side of at least
+                                   // one rule.
+    GrB_Index symbols_amount,           // The total number of terminals and nonterminals
+    const LAGraph_rule_EWCNF *rules, // The rules of the CFG.
+    GrB_Index rules_count,              // The total number of rules in the CFG.
+    uint8_t optimizations,               // Bitmask of LAGRAPH_CFL_OPT_* flags
+    char *msg                           // Message string for error reporting.
+);
+
+
 
 //------------------------------------------------------------------------------
 // a simple example of an algorithm
