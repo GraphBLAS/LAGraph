@@ -1,25 +1,3 @@
-Dec 8, 2026: version 1.2.2
-
-    * experimental: Context-Free Language (CFL) constrained path querying
-        (CFPQ) algorithms, operating on a grammar in WCNF/EWCNF and a
-        labeled graph:
-        - LAGraph_CFL_reachability: single-source CFL reachability
-        - LAGraph_CFL_reachability_advanced: CFL reachability with an optimized
-            matrix representation
-        - LAGraph_CFL_reachability_multsrc: multi-source CFL reachability
-        - LAGraph_CFL_reachability_multsrc_advanced: multi-source CFL reachability
-            with an optimized matrix representation
-        - LAGraph_CFL_single_path / LAGraph_CFL_extract_single_path:
-            single-path indexing and path extraction
-        - LAGraph_CFL_AllPaths / LAGraph_CFL_AllPaths_advanced: all-pairs CFL
-            reachability (standard and optimized)
-        - LAGraph_CFL_AllPaths_Kronecker / LAGraph_CFL_AllPaths_Kronecker_incr:
-            all-pairs CFL reachability via Kronecker products (full and
-            incremental)
-        - LAGraph_CFL_reachability_RSM / LAGraph_CFL_reachability_RSM_blocked:
-            CFL reachability via
-            recursive state machines (standard and blocked)
-
 Sept 1, 2025: version 1.2.1
 
     * MaxFlow: performance bug fix for results in HPEC'25 paper.
