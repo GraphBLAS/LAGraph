@@ -1033,17 +1033,18 @@ int LAGraph_SquareClustering
 //   (1, 2) via "ab"    (1-5-2)
 // Pairs such as (1, 4) are absent: "abb" and "abbb" are not in the language.
 //
-// The WCNF and EWCNF families take this grammar directly. The RSM and
-// Kronecker families take the equivalent RSM for the same language:
+// The WCNF and EWCNF families take this grammar directly. The RSM
+// family takes the equivalent RSM for the same language:
 //   q0 --a--> q1, q1 --S--> q1, q1 --b--> q2 (final).
 //
 // Families
 // ========
-// The algorithms split into four families by grammar input shape and by the
-// shared core they are built on:
+// The algorithms split into three families by language specification
+// (input representation):
 //
 //   1. WCNF family (LAGraph_rule_WCNF rules, built on LAGraph_CFL_reachability_core):
 //        LAGraph_CFL_reachability           reachability per nonterminal
+//        LAGraph_CFL_reachability_multsrc   reachability, multiple sources
 //        LAGraph_CFL_AllPaths               all-paths info per nonterminal
 //        LAGraph_CFL_single_path            one witness path per pair
 //        LAGraph_CFL_extract_single_path    materialize a witness path
@@ -1067,19 +1068,20 @@ int LAGraph_SquareClustering
 //                  check_grammar_input_ewcnf).
 //
 //   3. RSM family (RSM struct, no CFG rules):
-//        LAGraph_CFL_reachability_RSM
-//      Input:  RSM (regular structured grammar) + adj_matrices[t] per terminal;
+//        LAGraph_CFL_reachability_RSM            single reachable set
+//        LAGraph_CFL_AllPaths_Kronecker          all-pairs (Kronecker
+//                                                product method, multi-source
+//                                                BFS)
+//        LAGraph_CFL_AllPaths_Kronecker_incr     all-pairs (Kronecker
+//                                                product method, incremental
+//                                                transitive closure)
+//      Input:  RSM (regular structured grammar) + adj_matrices[t] per terminal
+//              (rsm->terminal_count of them); reachability_RSM also takes
 //              sources[] / num_sources / V.
-//      Output: a single reachable vector, allocated by the function.
-//      Validation: shared validators (check_rsm + check_adj_matrices).
-//
-//   4. Kronecker family (RSM struct, all-pairs):
-//        LAGraph_CFL_AllPaths_Kronecker
-//        LAGraph_CFL_AllPaths_Kronecker_incr
-//      Input:  RSM + adj_matrices[t] per terminal (rsm->terminal_count of
-//              them).
-//      Output: outputs[nt] per nonterminal + *M_transitions_out; handle array
-//              of size rsm->nonterminal_count, allocated by the caller.
+//      Output: reachability_RSM allocates a single reachable vector; the
+//              Kronecker variants allocate outputs[nt] per nonterminal +
+//              *M_transitions_out, with a caller-allocated handle array of
+//              size rsm->nonterminal_count.
 //      Validation: shared validators (check_rsm + check_adj_matrices).
 //
 // Rule formats (WCNF vs EWCNF)
@@ -1162,16 +1164,16 @@ int LAGraph_SquareClustering
 //     the vertex count V, every matrix V x V);
 //   - LAGraph_CFL_check_grammar_input: a WCNF grammar (WCNF family);
 //   - LAGraph_CFL_check_grammar_input_ewcnf: an EWCNF grammar (adv family);
-//   - LAGraph_CFL_check_rsm: an RSM struct (RSM and Kronecker families:
+//   - LAGraph_CFL_check_rsm: an RSM struct (RSM family:
 //     state/nonterminal counts positive, every terminal/nonterminal matrix
 //     non-NULL and Q x Q, every start state in range, every final-state
 //     vector non-NULL with size Q);
 //   - LAGraph_CFL_check_base_inputs: the WCNF convenience (adjacency matrices
 //     + WCNF grammar).
 // Each family adds its own domain-specific checks on top: the RSM family
-// checks the sources and the start nonterminal; the Kronecker family checks
-// terminal_count == terms_count and that the Q x V Kronecker dimension fits
-// in a GraphBLAS matrix.
+// checks the sources and the start nonterminal for reachability_RSM; the
+// all-pairs (Kronecker) RSM algorithms check terminal_count == terms_count
+// and that the Q x V Kronecker dimension fits in a GraphBLAS matrix.
 //------------------------------------------------------------------------------
 
 // Production rule of Context-free grammar in Weak Chomsky Normal Form
@@ -1639,8 +1641,7 @@ typedef struct
 
 // LAGraph_CFL_check_rsm: Checks an RSM struct
 //
-// Enforces the invariants that hold for every RSM-based family (RSM and
-// Kronecker):
+// Enforces the invariants that hold for the RSM family:
 //   - the struct is not NULL;
 //   - state_count > 0 and nonterminal_count > 0;
 //   - the terminal_matrices and nonterminal_matrices arrays are non-NULL and
@@ -1648,8 +1649,9 @@ typedef struct
 //   - start_states is non-NULL and every start_states[nt] < Q;
 //   - final_states is non-NULL and every final_states[nt] is non-NULL with
 //     size Q.
-// (The RSM family additionally checks start_nonterminal and the sources; the
-// Kronecker family additionally checks terminal_count == terms_count.)
+// (reachability_RSM additionally checks start_nonterminal and the sources;
+// the all-pairs (Kronecker) algorithms additionally check
+// terminal_count == terms_count.)
 //
 // If an error occurs: adds a message to the msg buffer,
 // returns the corresponding GrB_Info
