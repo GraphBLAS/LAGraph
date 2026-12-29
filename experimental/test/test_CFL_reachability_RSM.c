@@ -588,8 +588,10 @@ void test_TC19_no_terminal_transitions(void)
     check_all_impls("TC19a", rsm, graph_term, graph->n, sources, 1, NULL, 0);
 
     // (b) no terminals declared at all.
+    GrB_Index saved_terminal_count = rsm->terminal_count;
     rsm->terminal_count = 0;
     check_all_impls("TC19b", rsm, graph_term, graph->n, sources, 1, NULL, 0);
+    rsm->terminal_count = saved_terminal_count; // so free_rsm frees them
 
     LG_CFL_free_rsm (rsm);
     LG_CFL_free_adj_matrices (graph_term, graph->n_labels);
