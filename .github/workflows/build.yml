@@ -63,7 +63,7 @@ jobs:
 
   macos:
 
-    runs-on: macos-latest
+    runs-on: macos-14
 
     strategy:
       matrix:
@@ -79,11 +79,10 @@ jobs:
     - name: Install dependencies
       run: |
         brew uninstall cmake
-        # GraphBLAS needs an OpenMP runtime, which the runner image does not
-        # ship. The former libomp 14.0.6 pin relied on `brew extract`, which
-        # no longer works on Homebrew 4.x runners (homebrew/core is a virtual
-        # tap), and 14.0.6 has no arm64 bottle for the Apple Silicon runners.
-        brew install libomp
+        brew tap-new libomp/cask
+        brew extract --version=14.0.6 libomp libomp/cask
+        brew trust libomp/cask
+        brew install libomp@14.0.6
 
     - name: Build GraphBLAS
       run: |
@@ -97,8 +96,7 @@ jobs:
     - name: Build project
       run: |
         # adding an extra line to the CMakeLists.txt file to locate the libomp instance installed by brew
-        # ($(brew --prefix) is /usr/local on Intel and /opt/homebrew on Apple Silicon)
-        echo "include_directories(\"$(brew --prefix)/opt/libomp/include\")" | cat - CMakeLists.txt
+        echo 'include_directories("/usr/local/opt/libomp/include")' | cat - CMakeLists.txt
         cd build
         cmake ..
         JOBS=2 make
