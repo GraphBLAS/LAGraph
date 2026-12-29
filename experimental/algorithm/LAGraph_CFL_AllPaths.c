@@ -214,7 +214,7 @@ GrB_Info LAGraph_CFL_AllPaths(
         AllPaths_type,
         AllPaths_type));
 
-    GRB_TRY (GrB_Monoid_new (
+    GRB_TRY (GrB_Monoid_new_UDT (
         &AllPaths_monoid_get_nvals,
         AllPaths_add_get_nvals,
         (void*)(&bottom)));

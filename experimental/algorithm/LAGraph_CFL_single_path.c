@@ -184,7 +184,7 @@ GrB_Info LAGraph_CFL_single_path(
     GRB_TRY (GrB_BinaryOp_new (&PathIndex_add, (void *)add_path_index, PathIndex_type,
                              PathIndex_type, PathIndex_type));
 
-    GRB_TRY (GrB_Monoid_new (
+    GRB_TRY (GrB_Monoid_new_UDT (
         &PathIndex_monoid, PathIndex_add,
         (void *)(&bottom))); // ⊥ - neutral element for the addition operation
 
